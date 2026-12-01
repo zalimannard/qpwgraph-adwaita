@@ -29,6 +29,7 @@ class Window(Adw.ApplicationWindow):
         self.rules = []
         self.exclusive = False
         self.pending_path = None
+        self.profile_path = None
         self.pending_edits = {}
         self.undo_stack = []
         self.redo_stack = []
@@ -47,6 +48,11 @@ class Window(Adw.ApplicationWindow):
         self.empty = Adw.StatusPage(
             icon_name="audio-card-symbolic", title="Загрузка графа"
         )
+        self.retry = Gtk.Button(label="Переподключиться", halign=Gtk.Align.CENTER)
+        self.retry.add_css_class("suggested-action")
+        self.retry.set_visible(False)
+        self.retry.connect("clicked", lambda *_: self.start_engine())
+        self.empty.set_child(self.retry)
         self.stack.add_named(self.empty, "empty")
         self.stack.set_visible_child_name("empty")
         view.set_content(self.stack)
@@ -176,6 +182,11 @@ class Window(Adw.ApplicationWindow):
                 break
 
     def start_engine(self):
+        if self.closing or self.process is not None:
+            return
+        self.retry.set_visible(False)
+        self.empty.set_title("Подключение к движку")
+        self.empty.set_description("")
         try:
             proc = subprocess.Popen(
                 [Path(__file__).resolve().with_name("qpwgraph-engine")],
@@ -187,6 +198,7 @@ class Window(Adw.ApplicationWindow):
         except OSError as err:
             self.empty.set_title("Движок недоступен")
             self.empty.set_description(str(err))
+            self.retry.set_visible(True)
             return
         self.process = proc
 
@@ -195,20 +207,40 @@ class Window(Adw.ApplicationWindow):
                 for line in proc.stdout:
                     GLib.idle_add(self.receive, json.loads(line))
             finally:
+                proc.stdout.close()
                 proc.wait()
-                GLib.idle_add(self.ended)
+                GLib.idle_add(self.ended, proc)
 
         threading.Thread(target=listen, daemon=True).start()
 
-    def ended(self):
-        if not self.closing:
-            self.ready = False
-            self.graph.update_graph([], [])
-            self.stack.set_visible_child_name("empty")
-            self.empty.set_title("Связь с движком потеряна")
-            self.empty.set_description("Закройте и снова откройте приложение.")
-            self.active.set_visible(False)
-            self.status.set_text("")
+    def ended(self, proc):
+        if self.process is not proc:
+            return False
+        proc.stdin.close()
+        self.process = None
+        if self.closing:
+            return False
+        self.ready = False
+        if not self.pending_path:
+            self.pending_path = self.profile_path
+        self.graph.update_graph([], [])
+        self.rules = []
+        self.exclusive = False
+        self.pending_edits.clear()
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        self.history_controls()
+        self.active.set_visible(False)
+        self.status.set_text("")
+        if self.inspector:
+            self.inspector.refresh()
+        self.stack.set_visible_child_name("empty")
+        self.empty.set_title("Связь с движком потеряна")
+        self.empty.set_description(
+            "После переподключения схему можно будет активировать снова."
+            if self.pending_path else "Подключитесь снова, чтобы обновить граф."
+        )
+        self.retry.set_visible(True)
         return False
 
     def close_window(self, *_):
@@ -264,6 +296,7 @@ class Window(Adw.ApplicationWindow):
         )
         if have and not had_nodes:
             self.graph.add_tick_callback(self.fit_when_allocated)
+        self.profile_path = msg["profilePath"]
         self.rules = msg["rules"]
         self.exclusive = msg["exclusive"]
         self.titlebar.set_subtitle(msg["profile"] or "PipeWire")

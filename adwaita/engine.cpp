@@ -46,7 +46,6 @@ class Engine : public QObject {
   qpwgraph_alsamidi alsa{&canvas};
 #endif
   QTimer timer;
-  QHash<QString, qpwgraph_port *> ports;
   QString profile;
 
   void route(qpwgraph_port *out, qpwgraph_port *in, bool on) {
@@ -64,14 +63,12 @@ class Engine : public QObject {
 #ifdef CONFIG_ALSA_MIDI
     alsa.updateItems();
 #endif
-    ports.clear();
     QJsonArray nodes, links;
     for (auto *item : canvas.scene()->items()) {
       if (auto *n = qgraphicsitem_cast<qpwgraph_node *>(item)) {
         QJsonArray sockets;
         for (auto *p : n->ports()) {
           auto key = portKey(p);
-          ports.insert(key, p);
           auto type = qpwgraph_patchbay::textFromPortType(p->portType());
           sockets.append(QJsonObject{{"key", key},
                                      {"name", p->portNameLabel()},
@@ -96,7 +93,8 @@ class Engine : public QObject {
     }
     sendMessage({{"nodes", nodes},
                  {"links", links},
-                 {"profile", profile},
+                 {"profile", QFileInfo(profile).fileName()},
+                 {"profilePath", profile},
                  {"active", bay->isActivated()},
                  {"exclusive", bay->isExclusive()},
                  {"rules", rules}});
@@ -135,8 +133,21 @@ public:
     auto path = msg["path"].toString();
     auto *bay = canvas.patchbay();
     if (op == "link" || op == "unlink") {
-      auto *a = ports.value(msg["out"].toString()),
-           *b = ports.value(msg["in"].toString());
+      const auto outKey = msg["out"].toString();
+      const auto inKey = msg["in"].toString();
+      qpwgraph_port *a = nullptr, *b = nullptr;
+      for (auto *item : canvas.scene()->items()) {
+        auto *port = qgraphicsitem_cast<qpwgraph_port *>(item);
+        if (!port)
+          continue;
+        const auto key = portKey(port);
+        if (key == outKey)
+          a = port;
+        if (key == inKey)
+          b = port;
+        if (a && b)
+          break;
+      }
       if (!a || !b || !a->isOutput() || !b->isInput() ||
           a->portType() != b->portType() ||
           a->portNode()->nodeType() != b->portNode()->nodeType()) {
@@ -173,7 +184,7 @@ public:
       bay->setExclusive(false);
       bay->clear();
       bay->setItems(check.items());
-      profile = QFileInfo(path).fileName();
+      profile = QFileInfo(path).absoluteFilePath();
       refresh();
     } else if (op == "exclusive" && !profile.isEmpty()) {
       bay->setExclusive(msg["value"].toBool());

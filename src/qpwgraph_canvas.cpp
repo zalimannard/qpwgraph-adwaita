@@ -341,13 +341,13 @@ void qpwgraph_canvas::removeItem ( qpwgraph_item *item )
 {
 	if (item->type() == qpwgraph_node::Type) {
 		qpwgraph_node *node = static_cast<qpwgraph_node *> (item);
-		if (node && saveNode(node)) {
-			emit removed(node);
+		if (node) {
+			if (saveNode(node))
+				emit removed(node);
 			node->removePorts();
 			removeNodeKeys(node);
-		}
-		if (node)
 			m_nodes.removeAll(node);
+		}
 	}
 	else
 	if (item->type() == qpwgraph_port::Type) {
