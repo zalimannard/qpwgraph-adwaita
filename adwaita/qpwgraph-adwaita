@@ -124,7 +124,7 @@ class Window(Adw.ApplicationWindow):
             )
         )
         self.inspector = None
-        self.connect("close-request", self.stop)
+        self.connect("close-request", self.close_window)
         for name, action in [
             ("search", self.search_toggle),
             ("open", lambda: self.choose(False)),
@@ -211,11 +211,20 @@ class Window(Adw.ApplicationWindow):
             self.status.set_text("")
         return False
 
-    def stop(self, *_):
+    def close_window(self, *_):
+        tray = self.get_application().tray
+        if tray and tray.available:
+            self.set_visible(False)
+            return True
+        self.stop()
+        return False
+
+    def stop(self):
+        if self.closing:
+            return
         self.closing = True
         if self.process:
             self.process.stdin.close()
-        return False
 
     def send(self, op, **args):
         if self.process and self.process.poll() is None:
@@ -533,6 +542,7 @@ class App(Adw.Application):
             application_id="io.github.zalimannard.QpwgraphAdwaita",
             flags=Gio.ApplicationFlags.HANDLES_OPEN,
         )
+        self.tray = None
         for name, key in [
             ("search", "<Control>f"),
             ("open", "<Control>o"),
@@ -545,8 +555,27 @@ class App(Adw.Application):
             self.set_accels_for_action("win." + name, [key])
 
     def do_activate(self):
-        window = self.get_active_window() or Window(self)
+        windows = self.get_windows()
+        if windows:
+            window = windows[0]
+        else:
+            window = Window(self)
+            try:
+                from tray import Tray
+            except (ImportError, ValueError) as err:
+                print(f"Индикатор qpwgraph недоступен: {err}", file=sys.stderr)
+            else:
+                if self.get_dbus_connection():
+                    self.tray = Tray(window)
         window.present()
+
+    def do_shutdown(self):
+        if self.tray:
+            self.tray.dispose()
+            self.tray = None
+        for window in self.get_windows():
+            window.stop()
+        Adw.Application.do_shutdown(self)
 
     def do_open(self, files, count, hint):
         self.activate()
