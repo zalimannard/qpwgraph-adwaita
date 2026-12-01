@@ -1,0 +1,558 @@
+#!/usr/bin/python
+# SPDX-License-Identifier: GPL-2.0-or-later
+import json
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from canvas import Graph
+from gi.repository import Adw, Gio, GLib, Gtk
+
+
+def button(icon, title, action):
+    widget = Gtk.Button(icon_name=icon, tooltip_text=title)
+    widget.connect("clicked", lambda *_: action())
+    return widget
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(
+            application=app, title="qpwgraph", default_width=1080, default_height=680
+        )
+        self.ready = self.syncing = self.closing = False
+        self.rules = []
+        self.exclusive = False
+        self.pending_path = None
+        self.pending_edits = {}
+        self.undo_stack = []
+        self.redo_stack = []
+        self.process = None
+        self.toast = Adw.ToastOverlay()
+        self.set_content(self.toast)
+        view = Adw.ToolbarView()
+        self.toast.set_child(view)
+        header = Adw.HeaderBar()
+        self.titlebar = Adw.WindowTitle(title="qpwgraph", subtitle="PipeWire")
+        header.set_title_widget(self.titlebar)
+        view.add_top_bar(header)
+        self.graph = Graph(self.toggle_link, self.notify_user)
+        self.stack = Gtk.Stack()
+        self.stack.add_named(self.graph, "graph")
+        self.empty = Adw.StatusPage(
+            icon_name="audio-card-symbolic", title="Загрузка графа"
+        )
+        self.stack.add_named(self.empty, "empty")
+        self.stack.set_visible_child_name("empty")
+        view.set_content(self.stack)
+
+        header.pack_start(
+            button(
+                "document-open-symbolic", "Открыть схему", lambda: self.choose(False)
+            )
+        )
+        header.pack_start(
+            button(
+                "document-save-as-symbolic",
+                "Сохранить текущие соединения",
+                lambda: self.choose(True),
+            )
+        )
+        header.pack_end(
+            button("view-list-symbolic", "Список соединений", self.connections)
+        )
+        self.search = Gtk.SearchEntry(placeholder_text="Найти узел или порт")
+        self.search.connect("search-changed", self.filter_graph)
+        self.search.connect("activate", self.center_match)
+        self.bar = Gtk.SearchBar()
+        self.bar.set_child(self.search)
+        self.bar.connect_entry(self.search)
+        self.bar.set_show_close_button(True)
+        view.add_top_bar(self.bar)
+        header.pack_end(
+            button("system-search-symbolic", "Найти узел или порт", self.search_toggle)
+        )
+
+        bottom = Gtk.Box(
+            spacing=6, margin_start=10, margin_end=10, margin_top=5, margin_bottom=5
+        )
+        view.add_bottom_bar(bottom)
+        self.status = Gtk.Label(xalign=0, hexpand=True, ellipsize=3)
+        self.status.add_css_class("dim-label")
+        self.graph.update_property(
+            [Gtk.AccessibleProperty.LABEL],
+            ["Граф портов. Список соединений доступен по Ctrl+L."],
+        )
+        bottom.append(self.status)
+        self.active = Gtk.ToggleButton(
+            label="Восстанавливать связи",
+            tooltip_text="Поддерживать соединения из открытого файла",
+        )
+        self.active.set_visible(False)
+        self.active.connect("toggled", self.activate_bay)
+        bottom.append(self.active)
+        self.undo_button = button(
+            "edit-undo-symbolic",
+            "Отменить соединение или разрыв",
+            lambda: self.replay(False),
+        )
+        self.redo_button = button(
+            "edit-redo-symbolic", "Повторить изменение", lambda: self.replay(True)
+        )
+        for control in (self.undo_button, self.redo_button):
+            control.set_sensitive(False)
+            bottom.append(control)
+        controls = Gtk.Box()
+        controls.add_css_class("linked")
+        for icon, title, action in [
+            ("zoom-out-symbolic", "Уменьшить", lambda: self.graph.magnify(1 / 1.2)),
+            ("zoom-fit-best-symbolic", "Вместить граф", self.graph.fit),
+            ("zoom-in-symbolic", "Увеличить", lambda: self.graph.magnify(1.2)),
+        ]:
+            controls.append(button(icon, title, action))
+        bottom.append(controls)
+        bottom.append(
+            button(
+                "view-grid-symbolic",
+                "Расставить узлы по направлению сигнала",
+                self.arrange,
+            )
+        )
+        self.inspector = None
+        self.connect("close-request", self.stop)
+        for name, action in [
+            ("search", self.search_toggle),
+            ("open", lambda: self.choose(False)),
+            ("save", lambda: self.choose(True)),
+            ("fit", self.graph.fit),
+            ("links", self.connections),
+            ("undo", lambda: self.replay(False)),
+            ("redo", lambda: self.replay(True)),
+        ]:
+            a = Gio.SimpleAction.new(name, None)
+            a.connect("activate", lambda _a, _arg, run=action: run())
+            self.add_action(a)
+        self.start_engine()
+
+    def notify_user(self, message):
+        self.toast.add_toast(Adw.Toast(title=message))
+
+    def arrange(self):
+        self.graph.layout(reset=True)
+        self.graph.save_positions()
+        self.graph.fit()
+
+    def search_toggle(self):
+        self.bar.set_search_mode(not self.bar.get_search_mode())
+        if self.bar.get_search_mode():
+            self.search.grab_focus()
+        else:
+            self.search.set_text("")
+
+    def filter_graph(self, entry):
+        self.graph.query = entry.get_text().strip().casefold()
+        self.graph.queue_draw()
+
+    def center_match(self, *_):
+        for n in self.graph.nodes:
+            if (
+                self.graph.query
+                in (
+                    n["name"] + " " + " ".join(p["name"] for p in n["ports"])
+                ).casefold()
+            ):
+                x, y = n["pos"]
+                self.graph.pan = (
+                    self.graph.get_width() / 2 - (x + 111) * self.graph.zoom,
+                    self.graph.get_height() / 2
+                    - (y + n["height"] / 2) * self.graph.zoom,
+                )
+                self.graph.queue_draw()
+                break
+
+    def start_engine(self):
+        try:
+            proc = subprocess.Popen(
+                [Path(__file__).resolve().with_name("qpwgraph-engine")],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+            )
+        except OSError as err:
+            self.empty.set_title("Движок недоступен")
+            self.empty.set_description(str(err))
+            return
+        self.process = proc
+
+        def listen():
+            try:
+                for line in proc.stdout:
+                    GLib.idle_add(self.receive, json.loads(line))
+            finally:
+                proc.wait()
+                GLib.idle_add(self.ended)
+
+        threading.Thread(target=listen, daemon=True).start()
+
+    def ended(self):
+        if not self.closing:
+            self.ready = False
+            self.graph.update_graph([], [])
+            self.stack.set_visible_child_name("empty")
+            self.empty.set_title("Связь с движком потеряна")
+            self.empty.set_description("Закройте и снова откройте приложение.")
+            self.active.set_visible(False)
+            self.status.set_text("")
+        return False
+
+    def stop(self, *_):
+        self.closing = True
+        if self.process:
+            self.process.stdin.close()
+        return False
+
+    def send(self, op, **args):
+        if self.process and self.process.poll() is None:
+            try:
+                self.process.stdin.write(json.dumps(dict(op=op, **args)) + "\n")
+                self.process.stdin.flush()
+                return
+            except (OSError, ValueError):
+                pass
+        self.notify_user("Движок недоступен.")
+
+    def receive(self, msg):
+        if self.closing:
+            return False
+        if "nodes" not in msg:
+            self.notify_user(msg.get("notice") or msg.get("error", "Ошибка движка"))
+            return False
+        had_nodes = bool(self.graph.nodes)
+        self.graph.update_graph(msg["nodes"], msg["links"])
+        for pair, (want, mode) in list(self.pending_edits.items()):
+            if (pair in self.graph.edges) == want:
+                del self.pending_edits[pair]
+                if mode == "new":
+                    self.undo_stack.append((pair, want))
+                    self.redo_stack.clear()
+                elif mode == "undo":
+                    self.redo_stack.append(self.undo_stack.pop())
+                else:
+                    self.undo_stack.append(self.redo_stack.pop())
+        self.history_controls()
+        self.ready = True
+        have = bool(self.graph.nodes)
+        self.stack.set_visible_child_name("graph" if have else "empty")
+        self.empty.set_title("Нет доступных портов")
+        self.empty.set_description(
+            "Подключите устройство или запустите приложение, использующее PipeWire."
+        )
+        if have and not had_nodes:
+            self.graph.add_tick_callback(self.fit_when_allocated)
+        self.rules = msg["rules"]
+        self.exclusive = msg["exclusive"]
+        self.titlebar.set_subtitle(msg["profile"] or "PipeWire")
+        self.syncing = True
+        self.active.set_visible(bool(msg["profile"]))
+        self.active.set_active(msg["active"])
+        self.syncing = False
+        self.status.set_text(
+            f"Узлы: {len(self.graph.nodes)}   ·   Соединения: {len(self.graph.edges)}"
+        )
+        if self.inspector:
+            self.inspector.refresh()
+        if self.pending_path:
+            path, self.pending_path = self.pending_path, None
+            self.open_path(path)
+        return False
+
+    def fit_when_allocated(self, graph, frame_clock):
+        if graph.get_width() < 2 or graph.get_height() < 2:
+            return True
+        graph.fit()
+        return False
+
+    def activate_bay(self, widget):
+        if not self.syncing:
+            self.send("active", value=widget.get_active())
+
+    def toggle_link(self, a, b):
+        ports = self.graph.ports
+        if a not in ports or b not in ports:
+            return
+        if ports[b]["out"]:
+            a, b = b, a
+        if (
+            not ports[a]["out"]
+            or ports[b]["out"]
+            or ports[a]["type"] != ports[b]["type"]
+        ):
+            self.notify_user("Выберите выход и вход одного типа.")
+            return
+        self.edit((a, b), (a, b) not in self.graph.edges, "new")
+
+    def history_controls(self):
+        for widget, stack in (
+            (self.undo_button, self.undo_stack),
+            (self.redo_button, self.redo_stack),
+        ):
+            widget.set_sensitive(bool(stack) and not self.pending_edits)
+
+    def replay(self, redo):
+        stack = self.redo_stack if redo else self.undo_stack
+        if not stack or self.pending_edits:
+            return
+        pair, on = stack[-1]
+        if not all(key in self.graph.ports for key in pair) or (
+            pair in self.graph.edges
+        ) != (not on if redo else on):
+            self.notify_user("Этот маршрут уже изменился.")
+            stack.pop()
+            self.history_controls()
+            return
+        self.edit(pair, on if redo else not on, "redo" if redo else "undo")
+
+    def edit(self, pair, want, mode):
+        if self.pending_edits:
+            return
+        if self.active.get_active() and not want:
+            self.notify_user("Сначала выключите восстановление связей.")
+            return
+        self.pending_edits[pair] = (want, mode)
+        self.history_controls()
+        self.send("link" if want else "unlink", out=pair[0], **{"in": pair[1]})
+        token = self.pending_edits[pair]
+
+        def check():
+            if self.pending_edits.get(pair) is token and not self.closing:
+                del self.pending_edits[pair]
+                self.history_controls()
+                self.notify_user("Сервер не подтвердил изменение соединения.")
+            return False
+
+        GLib.timeout_add_seconds(3, check)
+
+    def connections(self):
+        if self.inspector is None:
+            self.inspector = Links(self)
+        self.inspector.present(self)
+
+    def open_path(self, path):
+        if self.ready:
+            self.send("load", path=str(path))
+        else:
+            self.pending_path = path
+
+    def choose(self, save):
+        filt = Gtk.FileFilter(name="Схема qpwgraph")
+        filt.add_pattern("*.qpwgraph")
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(filt)
+        dlg = Gtk.FileDialog(
+            title="Сохранить текущие соединения" if save else "Открыть схему",
+            filters=filters,
+        )
+
+        def done(dialog, result):
+            try:
+                file = (dialog.save_finish if save else dialog.open_finish)(result)
+                path = file.get_path()
+                if not path:
+                    self.notify_user("Выберите локальный файл.")
+                elif save:
+                    self.send("save", path=path)
+                else:
+                    self.open_path(path)
+            except GLib.Error as err:
+                if not err.matches(Gtk.DialogError.quark(), Gtk.DialogError.DISMISSED):
+                    self.notify_user(err.message)
+
+        if save:
+            dlg.set_initial_name("Соединения.qpwgraph")
+            dlg.save(self, None, done)
+        else:
+            dlg.open(self, None, done)
+
+
+class Links(Adw.PreferencesDialog):
+    def __init__(self, owner):
+        super().__init__(title="Соединения", content_width=520, content_height=540)
+        self.owner = owner
+        page = Adw.PreferencesPage()
+        self.add(page)
+        group = Adw.PreferencesGroup(title="Маршрут")
+        page.add(group)
+        self.out = Adw.ComboRow(title="Выход", enable_search=True)
+        self.inp = Adw.ComboRow(title="Вход", enable_search=True)
+        group.add(self.out)
+        group.add(self.inp)
+        self.apply = Gtk.Button(label="Соединить", halign=Gtk.Align.END, margin_top=8)
+        self.apply.add_css_class("suggested-action")
+        self.apply.connect("clicked", self.apply_link)
+        group.add(self.apply)
+        self.existing = Adw.PreferencesGroup(title="Активные соединения")
+        page.add(self.existing)
+        self.rule_group = Adw.PreferencesGroup(title="Открытая схема")
+        page.add(self.rule_group)
+        self.only = Adw.SwitchRow(
+            title="Исключительный режим",
+            subtitle="При восстановлении отключать конфликтующие связи",
+        )
+        self.rule_group.add(self.only)
+        self.only.connect("notify::active", self.exclusive_mode)
+        self.rule_rows = []
+        self.rows = []
+        self.names = {}
+        self.outkeys = []
+        self.inkeys = []
+        self.updating = False
+        self.out.connect("notify::selected", lambda *_: self.inputs())
+        self.inp.connect("notify::selected", lambda *_: self.state())
+        self.connect("closed", lambda *_: setattr(owner, "inspector", None))
+        self.refresh()
+
+    def exclusive_mode(self, widget, *_):
+        if self.updating:
+            return
+        if not widget.get_active():
+            self.owner.send("exclusive", value=False)
+            return
+        self.updating = True
+        widget.set_active(False)
+        self.updating = False
+        dialog = Adw.AlertDialog(
+            heading="Включить исключительный режим?",
+            body="Когда восстановление включено, qpwgraph сможет разрывать соединения, конфликтующие со схемой.",
+        )
+        dialog.add_response("cancel", "Отмена")
+        dialog.add_response("enable", "Включить")
+        dialog.set_response_appearance("enable", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_close_response("cancel")
+        dialog.connect(
+            "response",
+            lambda _d, r: (
+                self.owner.send("exclusive", value=True) if r == "enable" else None
+            ),
+        )
+        dialog.present(self)
+
+    def populate(self, combo, keys, oldkeys):
+        old = combo.get_selected()
+        prior = oldkeys[old] if old < len(oldkeys) else None
+        combo.set_model(Gtk.StringList.new([self.names[k] for k in keys]))
+        if prior in keys:
+            combo.set_selected(keys.index(prior))
+
+    def refresh(self):
+        self.updating = True
+        self.only.set_active(self.owner.exclusive)
+        self.rule_group.set_visible(self.owner.active.get_visible())
+        for row in self.rule_rows:
+            self.rule_group.remove(row)
+        self.rule_rows = []
+        for out_node, out_port, in_node, in_port in sorted(self.owner.rules):
+            row = Adw.ActionRow(
+                title=out_node + " → " + in_node,
+                subtitle=out_port + " → " + in_port,
+                use_markup=False,
+            )
+            self.rule_group.add(row)
+            self.rule_rows.append(row)
+        graph = self.owner.graph
+        self.names = {
+            p["key"]: n["name"] + " · " + p["name"]
+            for n in graph.nodes
+            for p in n["ports"]
+        }
+        keys = [k for k in self.names if graph.ports[k]["out"]]
+        self.populate(self.out, keys, self.outkeys)
+        self.outkeys = keys
+        self.updating = False
+        self.inputs()
+        for row in self.rows:
+            self.existing.remove(row)
+        self.rows = []
+        for a, b in sorted(graph.edges):
+            if a not in self.names or b not in self.names:
+                continue
+            row = Adw.ActionRow(
+                title=self.names[a], subtitle=self.names[b], use_markup=False
+            )
+            remove = button(
+                "list-remove-symbolic",
+                "Разъединить",
+                lambda a=a, b=b: self.owner.edit((a, b), False, "new"),
+            )
+            remove.set_valign(Gtk.Align.CENTER)
+            remove.add_css_class("flat")
+            row.add_suffix(remove)
+            self.existing.add(row)
+            self.rows.append(row)
+        self.existing.set_visible(bool(self.rows))
+
+    def inputs(self):
+        if self.updating:
+            return
+        i = self.out.get_selected()
+        ports = self.owner.graph.ports
+        kind = ports[self.outkeys[i]]["type"] if i < len(self.outkeys) else None
+        keys = [k for k, p in ports.items() if not p["out"] and p["type"] == kind]
+        self.updating = True
+        self.populate(self.inp, keys, self.inkeys)
+        self.inkeys = keys
+        self.updating = False
+        self.state()
+
+    def pair(self):
+        a, b = self.out.get_selected(), self.inp.get_selected()
+        if a < len(self.outkeys) and b < len(self.inkeys):
+            return self.outkeys[a], self.inkeys[b]
+
+    def state(self):
+        if not self.updating:
+            pair = self.pair()
+            self.apply.set_sensitive(bool(pair))
+            self.apply.set_label(
+                "Разъединить" if pair in self.owner.graph.edges else "Соединить"
+            )
+
+    def apply_link(self, *_):
+        if pair := self.pair():
+            self.owner.toggle_link(*pair)
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(
+            application_id="io.github.zalimannard.QpwgraphAdwaita",
+            flags=Gio.ApplicationFlags.HANDLES_OPEN,
+        )
+        for name, key in [
+            ("search", "<Control>f"),
+            ("open", "<Control>o"),
+            ("save", "<Control><Shift>s"),
+            ("fit", "<Control>0"),
+            ("links", "<Control>l"),
+            ("undo", "<Control>z"),
+            ("redo", "<Control><Shift>z"),
+        ]:
+            self.set_accels_for_action("win." + name, [key])
+
+    def do_activate(self):
+        window = self.get_active_window() or Window(self)
+        window.present()
+
+    def do_open(self, files, count, hint):
+        self.activate()
+        if files and files[0].get_path():
+            self.get_active_window().open_path(files[0].get_path())
+
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv))

@@ -131,3 +131,23 @@ install (FILES mimetypes/org.rncbc.${PROJECT_NAME}.application-x-${PROJECT_NAME}
 install (FILES man1/${PROJECT_NAME}.1
   DESTINATION ${CMAKE_INSTALL_MANDIR}/man1)
 
+
+# The native GNOME frontend shares the same graph drivers and patchbay implementation.
+add_executable(qpwgraph-engine
+  ../adwaita/engine.cpp
+  qpwgraph_canvas.cpp qpwgraph_command.cpp qpwgraph_connect.cpp qpwgraph_port.cpp
+  qpwgraph_node.cpp qpwgraph_toposort.cpp qpwgraph_item.cpp qpwgraph_sect.cpp
+  qpwgraph_pipewire.cpp qpwgraph_alsamidi.cpp qpwgraph_patchbay.cpp qpwgraph.qrc)
+target_include_directories(qpwgraph-engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+set_target_properties(qpwgraph-engine PROPERTIES CXX_STANDARD 20)
+target_link_libraries(qpwgraph-engine PRIVATE PkgConfig::PIPEWIRE Qt${QT_VERSION_MAJOR}::Widgets
+  Qt${QT_VERSION_MAJOR}::Svg Qt${QT_VERSION_MAJOR}::Xml)
+if(CONFIG_ALSA_MIDI)
+  target_link_libraries(qpwgraph-engine PRIVATE PkgConfig::ALSA)
+endif()
+install(TARGETS qpwgraph-engine RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/qpwgraph-adwaita COMPONENT adwaita)
+install(PROGRAMS ../adwaita/qpwgraph-adwaita DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/qpwgraph-adwaita COMPONENT adwaita)
+install(FILES ../adwaita/canvas.py DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/qpwgraph-adwaita COMPONENT adwaita)
+install(PROGRAMS ../adwaita/launch DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME qpwgraph-adwaita COMPONENT adwaita)
+configure_file(../adwaita/io.github.zalimannard.QpwgraphAdwaita.desktop.in io.github.zalimannard.QpwgraphAdwaita.desktop @ONLY)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/io.github.zalimannard.QpwgraphAdwaita.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications COMPONENT adwaita)

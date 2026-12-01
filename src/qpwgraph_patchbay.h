@@ -135,6 +135,8 @@ public:
 	bool isDirty() const
 		{ return (m_dirty > 0); }
 
+	static const char *textFromPortType(uint port_type);
+
 protected:
 
 	// Node and port type to text helpers.
@@ -142,7 +144,6 @@ protected:
 	static const char *textFromNodeType(uint node_type);
 
 	static uint portTypeFromText(const QString& text);
-	static const char *textFromPortType(uint port_type);
 
 private:
 

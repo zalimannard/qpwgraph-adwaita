@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+prefix=$(dirname "$(dirname "$(readlink -f "$0")")")
+exec "$prefix/libexec/qpwgraph-adwaita/qpwgraph-adwaita" "$@"

@@ -1,2 +1,4 @@
 build*
 *.txt.user
+
+adwaita/__pycache__/

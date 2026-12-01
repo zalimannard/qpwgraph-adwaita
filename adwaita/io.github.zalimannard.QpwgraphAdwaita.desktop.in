@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=qpwgraph (Adwaita)
+Comment=Управление соединениями PipeWire и ALSA MIDI
+Exec="@CMAKE_INSTALL_FULL_BINDIR@/qpwgraph-adwaita" %f
+Icon=org.rncbc.qpwgraph
+Terminal=false
+Categories=GNOME;GTK;AudioVideo;Audio;Midi;
+MimeType=application/x-qpwgraph-patchbay;
