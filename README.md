@@ -1,6 +1,10 @@
-# qpwgraph - A PipeWire Graph Qt GUI Interface
+# qpwgraph for GNOME
 
-![Screenshot](src/images/qpwgraph_screenshot-4.png)
+This branch includes a GTK 4 and libadwaita patchbay for PipeWire. [Build and launch the Adwaita frontend](adwaita/README.md).
+
+![The light Adwaita patchbay showing a PipeWire connection between two demonstration audio nodes.](docs/screenshots/overview.png)
+
+## Upstream Qt interface
 
   **qpwgraph** is a graph manager dedicated to [PipeWire](https://pipewire.org),
   using the [Qt C++ framework](https://qt.io), based and pretty much like the
